@@ -107,6 +107,14 @@ namespace DependencyInjection
         /// </summary>
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
+            // 只支持 Single：Scene 级服务是全局一张表，Additive 加载时旧场景仍然存在，
+            // 这里统一 Dispose + Initialize 会把旧场景正在用的服务一起销毁。
+            if (mode == LoadSceneMode.Additive)
+            {
+                Debug.LogWarning($"[DI] 检测到叠加加载 {scene.name}，框架只支持 Single 模式，本次未重新装配");
+                return;
+            }
+
             // 首场景已经在 Awake 里初始化过，这次回调要跳过，否则会重建一遍刚建好的 Scene 级服务
             if (!initialSceneEventHandled && scene.handle == initialScene.handle)
             {
@@ -153,7 +161,9 @@ namespace DependencyInjection
 
             if (Instance != this) return;
 
-            Injector.DisposeSceneServices();
+            // 退出释放：Root 级服务不再有「下一轮复用」的意义，必须一起释放，
+            // 否则它的 Dispose 永远不会被调用（过场景只清 Scene 级）。
+            Injector.DisposeAll();
             Instance = null;
         }
     }

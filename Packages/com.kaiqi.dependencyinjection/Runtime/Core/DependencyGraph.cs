@@ -93,18 +93,42 @@ namespace DependencyInjection
         /// <summary>
         /// 收集 [Provide] 方法：节点 key 为方法返回类型，依赖为方法参数类型。
         /// 这样「provider 方法本身需要参数」的情况也会进入依赖图，不会被误判为零依赖。
+        ///
+        /// 同一返回类型只允许一个 Provider。谁生效取决于程序集加载顺序与 GetMethods 枚举顺序，
+        /// 二者都不保证稳定；如果让后者静默覆盖前者，还会留下被覆盖方法的入边，
+        /// 导致入度虚高甚至误报循环依赖。所以这里直接报错。
         /// </summary>
         private void ProvideDependencyEdges()
         {
+            var methodsByService = new Dictionary<Type, List<MethodInfo>>();
+
             foreach (var method in scanSource.ProvideMethods)
             {
                 var serviceType = method.ReturnType;
                 if (serviceType == typeof(void)) continue;
 
-                if (provideMethods.ContainsKey(serviceType))
-                    runtime.LogWarning($"{serviceType.FullName} 存在多个 [Provide] 方法，后扫描到的将覆盖先扫描到的");
+                if (!methodsByService.TryGetValue(serviceType, out var methods))
+                    methodsByService[serviceType] = methods = new List<MethodInfo>();
+                methods.Add(method);
+            }
+
+            var conflicts = new List<string>();
+
+            foreach (var entry in methodsByService)
+            {
+                if (entry.Value.Count > 1)
+                {
+                    conflicts.Add(
+                        $"  {entry.Key.FullName} 存在多个 [Provide] 方法：\n"
+                        + string.Join("\n", entry.Value.Select(m => $"    - {m.DeclaringType.FullName}.{m.Name}()")));
+                    continue;   // 冲突类型不进图，避免留下不确定的边
+                }
+
+                var serviceType = entry.Key;
+                var method = entry.Value[0];
 
                 provideMethods[serviceType] = method;
+
                 var parameterTypes = method.GetParameters().Select(p => p.ParameterType).ToList();
                 dependencies[serviceType] = parameterTypes;
 
@@ -114,12 +138,21 @@ namespace DependencyInjection
                     outEdgeItems[dependency].Add(serviceType);
                 }
             }
+
+            if (conflicts.Count > 0)
+                throw new InvalidOperationException(
+                    "以下服务类型存在多个 [Provide] 方法，无法确定使用哪一个：\n"
+                    + string.Join("\n", conflicts)
+                    + "\n请只保留一个；需要按平台或条件切换实现时，在同一个 [Provide] 内部判断返回。");
         }
 
         /// <summary>
         /// 收集 [Inject] 构造函数：节点 key 为实现类型，依赖为构造参数类型。
         ///
-        /// 一个类型同时有 [Provide] 工厂和 [Inject] 构造函数属于手误，没有正当用法：
+        /// 同一类型只允许一个 [Inject] 构造函数，理由与重复 [Provide] 相同：
+        /// 多个重载无法决定用哪个，覆盖还会留下被覆盖重载的幽灵入边。
+        ///
+        /// 一个类型同时有 [Provide] 工厂和 [Inject] 构造函数也属于手误，没有正当用法：
         /// 有 [Inject] 构造函数就会被容器创建并按自身类型注册，[Provide] 因此是多余的。
         /// 这里先收集全部冲突再统一抛出，避免多个手误一次只能看到一个。
         /// </summary>
@@ -127,21 +160,39 @@ namespace DependencyInjection
         {
             var conflicts = new List<string>();
 
+            var ctorsByType = new Dictionary<Type, List<ConstructorInfo>>();
             foreach (var injectable in scanSource.InjectableConstructors)
             {
-                var injectableItemType = injectable.DeclaringType;
+                var type = injectable.DeclaringType;
+                if (!ctorsByType.TryGetValue(type, out var ctors))
+                    ctorsByType[type] = ctors = new List<ConstructorInfo>();
+                ctors.Add(injectable);
+            }
+
+            foreach (var entry in ctorsByType)
+            {
+                var injectableItemType = entry.Key;
+
+                if (entry.Value.Count > 1)
+                {
+                    conflicts.Add(
+                        $"  {injectableItemType.FullName} 存在多个 [Inject] 构造函数：\n"
+                        + string.Join("\n", entry.Value.Select(c =>
+                            $"    - ({string.Join(", ", c.GetParameters().Select(p => p.ParameterType.Name))})")));
+                    continue;
+                }
+
+                var injectable = entry.Value[0];
                 var parameterTypes = injectable.GetParameters().Select(p => p.ParameterType).ToList();
 
                 if (provideMethods.TryGetValue(injectableItemType, out var provider))
                 {
                     conflicts.Add(
-                        $"{injectableItemType.FullName} 同时声明了 [Inject] 构造函数和 [Provide] 工厂"
+                        $"  {injectableItemType.FullName} 同时声明了 [Inject] 构造函数和 [Provide] 工厂"
                         + $"（工厂在 {provider.DeclaringType.FullName}.{provider.Name}()）");
                     continue;
                 }
 
-                if (injectCtors.ContainsKey(injectableItemType))
-                    runtime.LogWarning($"{injectableItemType.FullName} 存在多个 [Inject] 构造函数，后扫描到的将覆盖先扫描到的");
                 injectCtors[injectableItemType] = injectable;
                 dependencies[injectableItemType] = parameterTypes;
 
@@ -167,9 +218,9 @@ namespace DependencyInjection
 
             if (conflicts.Count > 0)
                 throw new InvalidOperationException(
-                    "以下类型同时声明了 [Inject] 构造函数和 [Provide] 工厂，二者只能选一个：\n  "
-                    + string.Join("\n  ", conflicts)
-                    + "\n删掉 [Provide] 走构造注入，或删掉 [Inject] 构造函数走工厂。");
+                    "以下类型的创建方式不唯一，无法确定使用哪一个：\n"
+                    + string.Join("\n", conflicts)
+                    + "\n每种类型只能有一个来源：删掉多余的 [Provide]，或删掉多余的 [Inject] 构造函数。");
         }
 
         private void FieldDependencyEdges()

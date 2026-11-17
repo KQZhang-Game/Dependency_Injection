@@ -177,6 +177,15 @@ public class SceneService : IDisposableService
 }
 ```
 
+两级服务的销毁时机不同：
+
+| 作用域 | 何时 `Dispose` | 之后 |
+|---|---|---|
+| `Scene` | 每次过场景，反拓扑序 | 从 Scene 注册表清空，下一轮重建 |
+| `Root` | 应用退出（`Bootstrap` 销毁）时，反拓扑序 | 随容器一起丢弃 |
+
+`Root` 不参与过场景清理，只在 `Bootstrap.OnDestroy` 调用的 `Injector.DisposeAll()` 里释放。注意这个时机在移动端并不可靠：进程被系统杀掉时 `OnDestroy` 不会执行。需要确保落盘的数据不要依赖 `Dispose`，改为写一次即落盘，或用 `Application.wantsToQuit` 做同步收尾。
+
 `IServiceReady` 的回调在每次装配结束时触发：手动挂载时发生在 `Bootstrap.Awake` 内部，早于其他 MonoBehaviour 的 `Awake`；自动挂载时发生在 `AfterSceneLoad`，晚于场景对象的 `Awake`、早于 `Start`。两种情况都只应操作 DI 服务。只有服务与注入宿主会被回调；没有任何 `[Inject]` 成员的 MonoBehaviour 不在依赖图里。
 
 ## 解析服务
@@ -206,6 +215,7 @@ Bootstrap.Instance.Injector.InjectExternal(host);
 以下配置会在 `Injector.Initialize()` 抛出 `InvalidOperationException`，错误信息会列出具体类型：
 
 - 依赖成环
+- 同一服务类型存在多个 `[Provide]` 方法，或同一类型存在多个 `[Inject]` 构造函数
 - 普通类 Provider 宿主有 `[Inject]` 成员但没有 `[Inject]` 构造函数
 - 同一类型同时声明了 `[Inject]` 构造函数与 `[Provide]` 工厂
 - `Root` 级服务依赖 `Scene` 级服务

@@ -76,6 +76,19 @@ namespace DependencyInjection
                 "缺少 ServiceScope 时查作用域",
                 errors);
 
+            // 6. 同一返回类型有两个 [Provide]：谁生效取决于程序集加载顺序，无法确定，必须报错
+            var duplicateSource = NewSource();
+            duplicateSource.ProvideMethods = new[]
+            {
+                invalidHost.GetMethod(nameof(InvalidProviderHost.ProvideThing)),
+                typeof(DuplicateProviderHost).GetMethod(nameof(DuplicateProviderHost.ProvideServiceXAgain)),
+            };
+            ExpectThrows(
+                () => new DependencyGraph(new UnityRuntimeAdapter(), duplicateSource).Build(),
+                nameof(DuplicateProviderHost.ProvideServiceXAgain),
+                "重复 [Provide]",
+                errors);
+
             if (errors.Count == 0)
                 Debug.Log("<color=green>PASS: 构建期校验分支正确</color>");
             else
@@ -168,6 +181,12 @@ namespace DependencyInjection
         }
 
         public ServiceY ProvideOther() => new ServiceY();
+    }
+
+    /// <summary>第二个提供 ServiceX 的宿主，用来构造「同一返回类型有多个 [Provide]」的场景。</summary>
+    public class DuplicateProviderHost
+    {
+        public ServiceX ProvideServiceXAgain() => new ServiceX();
     }
 
     /// <summary>Scene 级服务，被 Root 级服务依赖时属于非法配置。</summary>

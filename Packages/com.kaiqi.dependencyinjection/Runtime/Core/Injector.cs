@@ -32,6 +32,9 @@ namespace DependencyInjection
 
         IList<Type> initializationOrder = new List<Type>();
 
+        // DisposeAll 只执行一次：销毁路径可能重复触发，释放逻辑不能跑两遍
+        private bool disposedAll;
+
         public Injector(IServiceRegistry registry, IDependencyRuntimeAdapter runtime)
             : this(registry, runtime, null) { }
 
@@ -197,6 +200,42 @@ namespace DependencyInjection
                 catch (Exception e)
                 {
                     runtime.LogError($"{node.Name} 在 Dispose 时抛出异常：{e}");
+                }
+            }
+
+            registry.ClearAllSceneService();
+            nodeScopes.Clear();
+        }
+
+        /// <summary>
+        /// 应用退出时调用：释放所有仍在注册表里的服务，Root 级也包含在内。
+        ///
+        /// 与 DisposeSceneServices 的区别只有筛选条件：这里不过滤作用域，
+        /// 因为退出后不会再有下一轮装配，Root 的复用前提已经消失。
+        /// 过场景时无法区分 Root / Scene（DisposeSceneServices 会清空 nodeScopes），
+        /// 所以这里不依赖作用域，直接以「注册表里还有实例」为准。
+        ///
+        /// 只调用一次：Bootstrap 的销毁路径可能重复触发，重复 Dispose 会让释放逻辑跑两遍。
+        /// </summary>
+        public void DisposeAll()
+        {
+            if (disposedAll) return;
+            disposedAll = true;
+
+            for (int i = initializationOrder.Count - 1; i >= 0; i--)
+            {
+                var node = initializationOrder[i];
+                if (!registry.TryGetValue(node, out var instance) || instance == null) continue;
+                if (!(instance is IDisposableService disposable)) continue;
+
+                // 单个服务失败不应阻断其余服务的释放
+                try
+                {
+                    disposable.Dispose();
+                }
+                catch (Exception e)
+                {
+                    runtime.LogError($"{node.Name} 在退出释放时抛出异常：{e}");
                 }
             }
 
