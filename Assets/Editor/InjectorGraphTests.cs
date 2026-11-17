@@ -628,6 +628,63 @@ namespace DependencyInjection
             if (extra.Length > 0) errors.Add($"{desc}，多出消费者: {string.Join(", ", extra.Select(t => t.Name))}");
         }
 
+        /// <summary>
+        /// 装配失败回滚测试：一个 Root 服务创建成功后，另一个服务因依赖无法解析而失败，
+        /// 验证本轮写入注册表的服务被「释放 + 移除」，不会被下一轮当成成功实例复用。
+        ///
+        /// 判据是第二轮的创建次数：若上一轮没回滚，Root 会被 IsReusableRoot 跳过创建，
+        /// 创建次数停留在 1；回滚后应重新创建，累计 2 次。
+        /// </summary>
+        [MenuItem("Tools/DI/Run Rollback Test")]
+        public static void RunRollbackTest()
+        {
+            var errors = new List<string>();
+
+            RollbackRootService.Reset();
+
+            var runtime = new UnityRuntimeAdapter();
+            var registry = new ServiceRegistry(runtime);
+            var injector = new Injector(registry, runtime, new FailingScanSource());
+
+            // 第一轮：预期在 FailingConsumer 解析未注册依赖时抛出
+            try
+            {
+                injector.Initialize();
+                errors.Add("Initialize() 应因依赖无法解析而抛出异常，实际正常返回");
+            }
+            catch (Exception e)
+            {
+                Debug.Log($"[回滚测试] 第一轮预期异常：{e.GetType().Name}: {e.Message}");
+            }
+
+            if (registry.TryGetValue(typeof(RollbackRootService), out _))
+                errors.Add("失败后 RollbackRootService 应已从注册表移除，实际仍在");
+
+            if (RollbackRootService.DisposeCount != 1)
+                errors.Add($"回滚应释放已创建的 Root 服务一次，实际 {RollbackRootService.DisposeCount} 次");
+
+            // 第二轮：同一 registry 再走一遍，验证上一轮没有留下可复用的半初始化实例
+            try
+            {
+                injector.Initialize();
+            }
+            catch (Exception)
+            {
+                // 预期再次失败，这里只关心回滚与重建行为
+            }
+
+            if (RollbackRootService.CreateCount != 2)
+                errors.Add($"回滚后第二轮应重新创建 Root 服务，实际累计创建 {RollbackRootService.CreateCount} 次");
+
+            if (RollbackRootService.DisposeCount != 2)
+                errors.Add($"第二轮失败应再次释放，累计释放应为 2 次，实际 {RollbackRootService.DisposeCount} 次");
+
+            if (registry.TryGetValue(typeof(RollbackRootService), out _))
+                errors.Add("第二轮失败后 RollbackRootService 仍留在注册表");
+
+            Report(errors, "装配失败后回滚正确，Root 服务未被半初始化实例复用");
+        }
+
         private static void ExpectInEdge(Injector injector, Type consumer, int expected, List<string> errors, string desc)
         {
             if (!injector.InEdgeCounts.TryGetValue(consumer, out var count))
@@ -691,6 +748,71 @@ namespace DependencyInjection
         {
             DisposeCount++;
         }
+    }
+
+    // ===== 以下为「装配失败回滚」测试专用类型 =====
+    // 不带任何真实特性：只通过 FailingScanSource 喂给依赖图，
+    // 因此不会进入 AppDomain 全量扫描，也就不会让其他测试的 Initialize 失败。
+
+    /// <summary>Root 服务：无依赖，先创建成功，是回滚需要释放的对象。</summary>
+    public class RollbackRootService : IDisposableService
+    {
+        public static int CreateCount;
+        public static int DisposeCount;
+
+        public static void Reset()
+        {
+            CreateCount = 0;
+            DisposeCount = 0;
+        }
+
+        public RollbackRootService()
+        {
+            CreateCount++;
+        }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+        }
+    }
+
+    /// <summary>永远不会有提供者的依赖类型，用来触发解析失败。</summary>
+    public class UnregisteredDependency
+    {
+    }
+
+    /// <summary>
+    /// 依赖 RollbackRootService 与该类型，前者解析成功、后者一定失败。
+    /// 参数顺序很重要：先解析成功项，保证失败发生时 Root 已经注册。
+    /// </summary>
+    public class FailingConsumer
+    {
+        public FailingConsumer(RollbackRootService root, UnregisteredDependency missing)
+        {
+        }
+    }
+
+    /// <summary>只暴露回滚测试需要的三个节点，其余扫描结果一律为空。</summary>
+    public class FailingScanSource : IDependencyScanSource
+    {
+        public MethodInfo[] ProvideMethods => Array.Empty<MethodInfo>();
+
+        public ConstructorInfo[] InjectableConstructors => new[]
+        {
+            typeof(RollbackRootService).GetConstructor(Type.EmptyTypes),
+            typeof(FailingConsumer).GetConstructor(new[] { typeof(RollbackRootService), typeof(UnregisteredDependency) }),
+        };
+
+        public FieldInfo[] InjectableFields => Array.Empty<FieldInfo>();
+        public PropertyInfo[] InjectableProperties => Array.Empty<PropertyInfo>();
+        public MethodInfo[] InjectableMethods => Array.Empty<MethodInfo>();
+
+        public Dictionary<Type, E_ServiceType> ServiceScopes => new Dictionary<Type, E_ServiceType>
+        {
+            { typeof(RollbackRootService), E_ServiceType.Root },
+            { typeof(FailingConsumer), E_ServiceType.Scene },
+        };
     }
 
     // ===== 以下为「Unregistered + InjectExternal」测试专用类型 =====

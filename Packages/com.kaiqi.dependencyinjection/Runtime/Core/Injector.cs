@@ -61,13 +61,69 @@ namespace DependencyInjection
 
             initializationOrder = Sorter.PerformKahnAlgorithm(graph.InEdgeCounts, graph.OutEdges);
 
-            Register();
-            memberInjector.InjectAll(initializationOrder);
-            memberInjector.NotifyReady(initializationOrder);
+            // 本轮写入注册表的服务。任何一步失败都要按反序撤销，
+            // 否则半初始化的 Root 会留在表里，被下一轮 IsReusableRoot 当成成功实例复用。
+            var committed = new List<CommittedService>();
+
+            try
+            {
+                Register(committed);
+                memberInjector.InjectAll(initializationOrder);
+                memberInjector.NotifyReady(initializationOrder);
+            }
+            catch
+            {
+                Rollback(committed);
+                throw;
+            }
+        }
+
+        /// <summary>本轮注册过的一个服务，回滚需要精确的实例与作用域。</summary>
+        private readonly struct CommittedService
+        {
+            public readonly Type Node;
+            public readonly E_ServiceType Scope;
+            public readonly object Instance;
+
+            public CommittedService(Type node, E_ServiceType scope, object instance)
+            {
+                Node = node;
+                Scope = scope;
+                Instance = instance;
+            }
+        }
+
+        /// <summary>
+        /// 回滚本轮注册的服务：按注册的逆序释放并移除。
+        /// 只处理本轮写入的项，早前轮次成功创建的 Root 服务不在列表里，不会被误删。
+        /// 释放失败不再抛出——原始异常才是需要暴露的那个。
+        /// </summary>
+        private void Rollback(List<CommittedService> committed)
+        {
+            for (int i = committed.Count - 1; i >= 0; i--)
+            {
+                var item = committed[i];
+
+                if (item.Instance is IDisposableService disposable)
+                {
+                    try
+                    {
+                        disposable.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        runtime.LogError($"{item.Node.Name} 在装配回滚释放时抛出异常：{e}");
+                    }
+                }
+
+                registry.Unregister(item.Node, item.Scope);
+            }
+
+            committed.Clear();
         }
 
         /// <summary>按拓扑序创建服务：Provider 走工厂方法，Constructor 走 [Inject] 构造函数。</summary>
-        private void Register()
+        private void Register(List<CommittedService> committed)
         {
             foreach (var node in initializationOrder)
             {
@@ -88,6 +144,7 @@ namespace DependencyInjection
                         var args = graph.Dependencies[node].Select(t => Resolve(t, $"{method.DeclaringType.Name}.{method.Name}()")).ToArray();
                         var instance = method.Invoke(host, args);
                         registry.Register(node, instance, scope);
+                        committed.Add(new CommittedService(node, scope, instance));
                         memberInjector.MarkCreated(node);
                         break;
                     }
@@ -102,6 +159,7 @@ namespace DependencyInjection
                         var args = graph.Dependencies[node].Select(t => Resolve(t, $"{node.Name} 的 [Inject] 构造函数")).ToArray();
                         var instance = ctor.Invoke(args);
                         registry.Register(node, instance, scope);
+                        committed.Add(new CommittedService(node, scope, instance));
                         memberInjector.MarkCreated(node);
                         break;
                     }

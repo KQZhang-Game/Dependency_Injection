@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -79,7 +80,19 @@ namespace DependencyInjection
 
             // 首个场景：场景对象此时都已实例化，就地完成一次初始化
             Debug.Log($"[DI] Initialize #{++initializeCount}（来源：{nameof(Awake)}）");
-            Injector.Initialize();
+
+            try
+            {
+                Injector.Initialize();
+            }
+            catch (Exception e)
+            {
+                // 装配失败时容器可能残留半初始化的实例，继续运行只会把问题推到更远的地方。
+                // 明确报错并销毁自身，让故障停在第一现场。
+                Shutdown("首个场景装配失败", e);
+                return;
+            }
+
             Debug.Log($"[DI] 扫描 {scanSource.ScannedAssemblyCount} 个程序集 / {scanSource.ScannedTypeCount} 个候选类型（{scanSource.LastScanMilliseconds} ms）");
 
             SceneManager.sceneLoaded += OnSceneLoaded;
@@ -104,7 +117,34 @@ namespace DependencyInjection
 
             Injector.DisposeSceneServices();
             Debug.Log($"[DI] Initialize #{++initializeCount}（来源：{nameof(OnSceneLoaded)}）");
-            Injector.Initialize();
+
+            try
+            {
+                Injector.Initialize();
+            }
+            catch (Exception e)
+            {
+                // sceneLoaded 是事件回调，异常会被 Unity 吞掉；必须显式处理，
+                // 否则游戏会带着一个只装配了一半的容器继续跑。
+                Shutdown("新场景装配失败", e);
+            }
+        }
+
+        /// <summary>
+        /// 装配失败后的统一收尾：打出原始异常、断开订阅、销毁自身。
+        /// 容器里的服务已由 Injector 回滚，这里不再重复清理。
+        /// </summary>
+        private void Shutdown(string reason, Exception e)
+        {
+            Debug.LogError($"[DI] {reason}，容器已销毁，后续不再注入：{e}");
+
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+
+            Instance = null;
+            Registry = null;
+            Injector = null;
+
+            Destroy(gameObject);
         }
 
         private void OnDestroy()
