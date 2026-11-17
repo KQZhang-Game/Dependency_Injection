@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace DependencyInjection
 {
@@ -20,6 +22,10 @@ namespace DependencyInjection
         // 注入与就绪回调据此跳过，避免对同一个实例重复注入、重复回调。
         readonly HashSet<Type> createdThisRound = new HashSet<Type>();
 
+        // 本轮已经回调过就绪的实例。基类与子类各有一个场景节点时，
+        // FindObjectsByType 会把同一个实例找出来两次，去重保证 OnServicesReady 只调用一次。
+        readonly HashSet<object> readyInstances = new HashSet<object>(ReferenceComparer.Instance);
+
         public MemberInjector(IServiceRegistry registry, DependencyGraph graph, IDependencyRuntimeAdapter runtime)
         {
             this.registry = registry;
@@ -27,10 +33,11 @@ namespace DependencyInjection
             this.runtime = runtime;
         }
 
-        /// <summary>开始新的一轮装配，清掉上一轮的创建记录。</summary>
+        /// <summary>开始新的一轮装配，清掉上一轮的创建与会话记录。</summary>
         public void BeginRound()
         {
             createdThisRound.Clear();
+            readyInstances.Clear();
         }
 
         /// <summary>标记某个节点在本轮被容器真正创建。</summary>
@@ -79,8 +86,9 @@ namespace DependencyInjection
 
                 foreach (var host in GetInjectionHosts(node))
                 {
-                    if (host is IServiceReady ready)
-                        ready.OnServicesReady();
+                    if (!(host is IServiceReady ready)) continue;
+                    if (!readyInstances.Add(host)) continue;
+                    ready.OnServicesReady();
                 }
             }
         }
@@ -111,16 +119,30 @@ namespace DependencyInjection
         /// <summary>按节点类型而非 host.GetType() 查成员：宿主可能是子类，注入点仍按声明类型登记。</summary>
         private void Inject(object host, Type hostType)
         {
-            if (graph.InjectFields.TryGetValue(hostType, out var fields))
+            graph.InjectFields.TryGetValue(hostType, out var fields);
+            graph.InjectProperties.TryGetValue(hostType, out var properties);
+            graph.InjectMethods.TryGetValue(hostType, out var methods);
+
+            ApplyMembers(host, hostType, fields, properties, methods);
+        }
+
+        private void ApplyMembers(
+            object host,
+            Type hostType,
+            List<FieldInfo> fields,
+            List<PropertyInfo> properties,
+            List<MethodInfo> methods)
+        {
+            if (fields != null)
                 foreach (var field in fields)
                     field.SetValue(host, Resolve(field.FieldType, $"{hostType.Name}.{field.Name}"));
 
-            if (graph.InjectProperties.TryGetValue(hostType, out var properties))
+            if (properties != null)
                 foreach (var property in properties)
                     if (property.CanWrite)
                         property.SetValue(host, Resolve(property.PropertyType, $"{hostType.Name}.{property.Name}"));
 
-            if (graph.InjectMethods.TryGetValue(hostType, out var methods))
+            if (methods != null)
                 foreach (var method in methods)
                     method.Invoke(host, method.GetParameters().Select(p => Resolve(p.ParameterType, $"{hostType.Name}.{method.Name}")).ToArray());
         }
@@ -129,11 +151,21 @@ namespace DependencyInjection
         /// 给「容器不创建、由外部代码 new 出来」的对象注入。
         /// 适用于 Unregistered 类型，也适用于本来就不该由容器管理生命周期的对象。
         /// 必须在 Initialize 之后调用：那时依赖服务才在注册表里。
+        ///
+        /// 沿继承链逐层应用「声明在各自类型上」的成员：基类（含抽象基类）上的注入点也生效。
+        /// 每个成员只在它的声明类型处出现一次，不会重复赋值或重复调用。
         /// </summary>
         public void InjectExternal(object host)
         {
             if (host == null) throw new ArgumentNullException(nameof(host));
-            Inject(host, host.GetType());
+
+            for (var type = host.GetType(); type != null && type != typeof(object); type = type.BaseType)
+            {
+                if (!graph.TryGetDeclaredMembers(type, out var fields, out var properties, out var methods))
+                    continue;
+
+                ApplyMembers(host, type, fields, properties, methods);
+            }
         }
 
         /// <summary>
@@ -148,6 +180,19 @@ namespace DependencyInjection
 
             throw new InvalidOperationException(
                 $"DI 无法解析服务 {type.FullName}：未注册或实例为 null（依赖方：{requester}）");
+        }
+
+        /// <summary>
+        /// 按引用比较实例。业务类型可能重写 Equals，去重必须认「同一个对象」，
+        /// 不能被值相等误导成两个不同实例。
+        /// </summary>
+        private sealed class ReferenceComparer : IEqualityComparer<object>
+        {
+            public static readonly ReferenceComparer Instance = new ReferenceComparer();
+
+            bool IEqualityComparer<object>.Equals(object x, object y) => ReferenceEquals(x, y);
+
+            int IEqualityComparer<object>.GetHashCode(object obj) => RuntimeHelpers.GetHashCode(obj);
         }
     }
 }

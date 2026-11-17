@@ -155,6 +155,13 @@ Provider 宿主规则：
 - 普通类宿主：同一声明类型只创建一个实例，多个 `[Provide]` 共享
 - 普通类宿主如果有 `[Inject]` 成员，必须同时声明 `[Inject]` 构造函数，否则构建期报错
 
+继承规则：
+
+- `[Inject]` 字段 / 属性 / 方法可以声明在基类上，包括抽象基类；成员会沿继承链合并到具体子类
+- 场景对象由声明类型的节点统一查找注入（`FindObjectsByType` 会连带子类实例），不会重复注入
+- `[Provide]` 与 `[Inject]` 构造函数必须写在具体类上；声明在抽象类上会在构建期报错
+- `InjectExternal` 同样沿继承链注入，基类上的注入点对容器外创建的对象也生效
+
 作用域规则：
 
 - `Scene` 服务每次过场景销毁重建
@@ -216,6 +223,7 @@ Bootstrap.Instance.Injector.InjectExternal(host);
 
 - 依赖成环
 - 同一服务类型存在多个 `[Provide]` 方法，或同一类型存在多个 `[Inject]` 构造函数
+- `[Provide]` 或 `[Inject]` 构造函数声明在抽象类上
 - 普通类 Provider 宿主有 `[Inject]` 成员但没有 `[Inject]` 构造函数
 - 同一类型同时声明了 `[Inject]` 构造函数与 `[Provide]` 工厂
 - `Root` 级服务依赖 `Scene` 级服务
@@ -264,7 +272,6 @@ Measure Reflection Cost       扫描与装配耗时
 
 - `[Inject]` 标在没有 setter 的只读属性上会被静默跳过，请改用字段注入或补 setter
 - 场景里的 MonoBehaviour 服务实现 `IDisposableService` 时，过场景清理阶段实例已是 Unity 假 null，`Dispose` 不会被调用，应改在 `OnDestroy` 里释放
-- `InjectExternal` 按 `host.GetType()` 查找成员，子类实例不会注入基类上的 `[Inject]` 成员
 - 扫描只覆盖直接引用 `DependencyInjection` 的程序集：无 asmdef 的项目依赖框架程序集 `autoReferenced: true` 才能被扫到；运行时通过 `Assembly.Load` 晚加载的程序集也扫不到。扫描结果按扫描源缓存，过场景不重扫
 - IL2CPP 构建时被反射访问的成员需要 `link.xml` 保留
 

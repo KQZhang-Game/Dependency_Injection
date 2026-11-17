@@ -44,6 +44,16 @@ namespace DependencyInjection
         readonly Dictionary<Type, List<PropertyInfo>> injectProperties = new Dictionary<Type, List<PropertyInfo>>();
         readonly Dictionary<Type, List<MethodInfo>> injectMethods = new Dictionary<Type, List<MethodInfo>>();
 
+        // 声明类型 -> 成员（含抽象类）。抽象类不是节点，但它的成员要合并给具体子类；
+        // InjectExternal 也靠这份数据沿继承链注入。
+        readonly Dictionary<Type, List<FieldInfo>> declaredInjectFields = new Dictionary<Type, List<FieldInfo>>();
+        readonly Dictionary<Type, List<PropertyInfo>> declaredInjectProperties = new Dictionary<Type, List<PropertyInfo>>();
+        readonly Dictionary<Type, List<MethodInfo>> declaredInjectMethods = new Dictionary<Type, List<MethodInfo>>();
+
+        // 可能真正存在实例的类型，继承成员按它展开。抽象类只有是 MonoBehaviour 时才算，
+        // 其余抽象类无法实例化，不给它们建节点。
+        readonly HashSet<Type> hostCandidates = new HashSet<Type>();
+
         public DependencyGraph(IDependencyRuntimeAdapter runtime) : this(runtime, new ScannerScanSource())
         {
         }
@@ -66,10 +76,16 @@ namespace DependencyInjection
             injectFields.Clear();
             injectProperties.Clear();
             injectMethods.Clear();
+            declaredInjectFields.Clear();
+            declaredInjectProperties.Clear();
+            declaredInjectMethods.Clear();
+            hostCandidates.Clear();
             nodeKinds.Clear();
 
             ProvideDependencyEdges();
             ConstructDependencyEdges();
+            ValidateAbstractCreators(); // 抽象类不能承载 [Provide] / [Inject] 构造函数
+            CollectHostCandidates();    // 继承成员按候选宿主展开，先算出候选集
             FieldDependencyEdges();
             PropertyDependencyEdges();
             MethodDependencyEdges();
@@ -223,51 +239,165 @@ namespace DependencyInjection
                     + "\n每种类型只能有一个来源：删掉多余的 [Provide]，或删掉多余的 [Inject] 构造函数。");
         }
 
+        /// <summary>
+        /// 抽象类不能作为创建方式的声明者：既不能被容器实例化，也不能作为场景宿主被查找
+        /// （场景里可能有多个子类实例，无法确定用哪一个）。
+        /// 这类配置必然是手误，构建期直接报错，不能让它从扫描结果里静默消失。
+        /// </summary>
+        private void ValidateAbstractCreators()
+        {
+            var problems = new List<string>();
+
+            foreach (var entry in provideMethods)
+            {
+                var hostType = entry.Value.DeclaringType;
+                if (!hostType.IsAbstract) continue;
+                problems.Add(
+                    $"  {hostType.FullName}.{entry.Value.Name}() 声明了 [Provide]（服务 {entry.Key.FullName}）");
+            }
+
+            foreach (var type in injectCtors.Keys)
+            {
+                if (!type.IsAbstract) continue;
+                problems.Add($"  {type.FullName} 的构造函数声明了 [Inject]");
+            }
+
+            if (problems.Count == 0) return;
+
+            throw new InvalidOperationException(
+                "以下创建方式声明在抽象类上，抽象类无法实例化：\n"
+                + string.Join("\n", problems)
+                + "\n请把 [Provide] / [Inject] 构造函数移到具体类；抽象基类只应承载 [Inject] 成员。");
+        }
+
         private void FieldDependencyEdges()
         {
-            foreach (var injectable in scanSource.InjectableFields)
+            foreach (var group in GroupByDeclaringType(scanSource.InjectableFields, field => field.DeclaringType))
             {
-                var injectableItemType = injectable.DeclaringType;
-                var fieldType = injectable.FieldType;
-                if (!outEdgeItems.ContainsKey(fieldType)) outEdgeItems[fieldType] = new HashSet<Type>();
-                outEdgeItems[fieldType].Add(injectableItemType);
-
-                if (!injectFields.TryGetValue(injectableItemType, out var fields))
-                    injectFields[injectableItemType] = fields = new List<FieldInfo>();
-                fields.Add(injectable);
+                declaredInjectFields[group.Key] = group.Value;
+                AddMemberEdges(
+                    group.Key,
+                    group.Value,
+                    (field, host) => AddOutEdge(field.FieldType, host),
+                    injectFields);
             }
         }
 
         private void PropertyDependencyEdges()
         {
-            foreach (var injectable in scanSource.InjectableProperties)
+            foreach (var group in GroupByDeclaringType(scanSource.InjectableProperties, property => property.DeclaringType))
             {
-                var injectableItemType = injectable.DeclaringType;
-                var propertyType = injectable.PropertyType;
-                if (!outEdgeItems.ContainsKey(propertyType)) outEdgeItems[propertyType] = new HashSet<Type>();
-                outEdgeItems[propertyType].Add(injectableItemType);
-
-                if (!injectProperties.TryGetValue(injectableItemType, out var properties))
-                    injectProperties[injectableItemType] = properties = new List<PropertyInfo>();
-                properties.Add(injectable);
+                declaredInjectProperties[group.Key] = group.Value;
+                AddMemberEdges(
+                    group.Key,
+                    group.Value,
+                    (property, host) => AddOutEdge(property.PropertyType, host),
+                    injectProperties);
             }
         }
 
         private void MethodDependencyEdges()
         {
-            foreach (var injectable in scanSource.InjectableMethods)
+            foreach (var group in GroupByDeclaringType(scanSource.InjectableMethods, method => method.DeclaringType))
             {
-                var injectableItemType = injectable.DeclaringType;
-                foreach (var type in injectable.GetParameters().Select(p => p.ParameterType))
-                {
-                    if (!outEdgeItems.ContainsKey(type)) outEdgeItems[type] = new HashSet<Type>();
-                    outEdgeItems[type].Add(injectableItemType);
-                }
-
-                if (!injectMethods.TryGetValue(injectableItemType, out var methods))
-                    injectMethods[injectableItemType] = methods = new List<MethodInfo>();
-                methods.Add(injectable);
+                declaredInjectMethods[group.Key] = group.Value;
+                AddMemberEdges(
+                    group.Key,
+                    group.Value,
+                    (method, host) =>
+                    {
+                        foreach (var parameter in method.GetParameters())
+                            AddOutEdge(parameter.ParameterType, host);
+                    },
+                    injectMethods);
             }
+        }
+
+        private static Dictionary<Type, List<TMember>> GroupByDeclaringType<TMember>(
+            IEnumerable<TMember> members,
+            Func<TMember, Type> declaringTypeOf)
+        {
+            var grouped = new Dictionary<Type, List<TMember>>();
+            foreach (var member in members)
+            {
+                var declaringType = declaringTypeOf(member);
+                if (!grouped.TryGetValue(declaringType, out var list))
+                    grouped[declaringType] = list = new List<TMember>();
+                list.Add(member);
+            }
+            return grouped;
+        }
+
+        /// <summary>
+        /// 收集可能真正存在实例的类型：容器会创建的类型（构造函数注入、服务返回类型、Provider 宿主），
+        /// 以及声明了注入成员的类型。继承成员只展开到这些类型上，避免为不可能存在的实例建节点。
+        /// </summary>
+        private void CollectHostCandidates()
+        {
+            hostCandidates.Clear();
+
+            foreach (var type in injectCtors.Keys) AddHostCandidate(type);
+            foreach (var serviceType in provideMethods.Keys) AddHostCandidate(serviceType);
+            foreach (var method in provideMethods.Values) AddHostCandidate(method.DeclaringType);
+            foreach (var field in scanSource.InjectableFields) AddHostCandidate(field.DeclaringType);
+            foreach (var property in scanSource.InjectableProperties) AddHostCandidate(property.DeclaringType);
+            foreach (var method in scanSource.InjectableMethods) AddHostCandidate(method.DeclaringType);
+        }
+
+        private void AddHostCandidate(Type type)
+        {
+            if (type == null || !type.IsClass) return;
+
+            // 抽象类只有在场景里才可能有实例（FindObjectsByType 会连带子类），
+            // 其余抽象类无法实例化，不能作为宿主节点
+            if (type.IsAbstract && !runtime.IsSceneBehaviour(type)) return;
+
+            hostCandidates.Add(type);
+        }
+
+        /// <summary>
+        /// 把一个声明类型上的成员登记到它应该注入的宿主节点。
+        ///
+        /// 场景类型（MonoBehaviour，含抽象基类）：声明类型本身就是节点，
+        /// 场景查找会连带子类实例，因此只登记在声明类型上，子类节点不再重复登记。
+        ///
+        /// 非场景类型：声明类型及其所有具体子类都可能有实例。抽象类自己不能实例化，
+        /// 成员只合并给具体子类；具体基类保留自身节点，同时也合并给子类。
+        /// </summary>
+        private void AddMemberEdges<TMember>(
+            Type declaringType,
+            List<TMember> members,
+            Action<TMember, Type> addDependencyEdges,
+            Dictionary<Type, List<TMember>> target)
+        {
+            foreach (var host in GetMemberHosts(declaringType))
+            {
+                if (!target.TryGetValue(host, out var list))
+                    target[host] = list = new List<TMember>();
+                list.AddRange(members);
+
+                foreach (var member in members)
+                    addDependencyEdges(member, host);
+            }
+        }
+
+        private IEnumerable<Type> GetMemberHosts(Type declaringType)
+        {
+            if (runtime.IsSceneBehaviour(declaringType))
+            {
+                yield return declaringType;
+                yield break;
+            }
+
+            foreach (var host in hostCandidates)
+                if (declaringType.IsAssignableFrom(host))
+                    yield return host;
+        }
+
+        private void AddOutEdge(Type dependency, Type consumer)
+        {
+            if (!outEdgeItems.ContainsKey(dependency)) outEdgeItems[dependency] = new HashSet<Type>();
+            outEdgeItems[dependency].Add(consumer);
         }
 
         /// <summary>
@@ -321,7 +451,7 @@ namespace DependencyInjection
                 var kind = Classify(node);
                 nodeKinds[node] = kind;
 
-                if (kind == E_NodeKind.Unregistered && IsInjectionHost(node))
+                if (kind == E_NodeKind.Unregistered && IsInjectionHost(node) && !HasHostedDescendant(node))
                     externalHosts.Add(node);
             }
 
@@ -344,6 +474,18 @@ namespace DependencyInjection
         /// <summary>该节点是否有需要注入的成员，用来区分「注入宿主」和「纯依赖类型」。</summary>
         private bool IsInjectionHost(Type node) =>
             injectFields.ContainsKey(node) || injectProperties.ContainsKey(node) || injectMethods.ContainsKey(node);
+
+        /// <summary>
+        /// 该类型是否有子类会成为宿主。有的话它的成员已经合并给子类，
+        /// 再提示「容器不会注入它」会误导，问题应该指向真正没有来源的子类。
+        /// </summary>
+        private bool HasHostedDescendant(Type type)
+        {
+            foreach (var host in hostCandidates)
+                if (host != type && type.IsAssignableFrom(host))
+                    return true;
+            return false;
+        }
 
         /// <summary>
         /// 普通类 Provider 宿主若没有 [Inject] 构造函数，容器只能 Activator 无参创建，它不会进入注入流程；
@@ -414,6 +556,22 @@ namespace DependencyInjection
         public IReadOnlyDictionary<Type, List<MethodInfo>> InjectMethods => injectMethods;
         public IReadOnlyDictionary<Type, E_NodeKind> NodeKinds => nodeKinds;
         public IEnumerable<Type> Nodes => inEdgeCounts.Keys;
+
+        /// <summary>
+        /// 取声明在指定类型上的注入成员（不含继承）。InjectExternal 沿继承链逐层调用它，
+        /// 让基类（含抽象基类）上的注入点在容器外手工创建的对象上也能生效。
+        /// </summary>
+        public bool TryGetDeclaredMembers(
+            Type type,
+            out List<FieldInfo> fields,
+            out List<PropertyInfo> properties,
+            out List<MethodInfo> methods)
+        {
+            var hasFields = declaredInjectFields.TryGetValue(type, out fields);
+            var hasProperties = declaredInjectProperties.TryGetValue(type, out properties);
+            var hasMethods = declaredInjectMethods.TryGetValue(type, out methods);
+            return hasFields || hasProperties || hasMethods;
+        }
 
         public string DescribeGraph()
         {

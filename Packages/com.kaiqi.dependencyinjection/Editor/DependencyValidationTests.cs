@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using UnityEditor;
 using UnityEngine;
@@ -88,6 +89,52 @@ namespace DependencyInjection
                 nameof(DuplicateProviderHost.ProvideServiceXAgain),
                 "重复 [Provide]",
                 errors);
+
+            // 7. [Provide] 声明在抽象类上：抽象类无法实例化，必须构建期报错，不能静默丢弃
+            var abstractProviderSource = NewSource();
+            abstractProviderSource.ProvideMethods = new[]
+            {
+                typeof(AbstractProviderHost).GetMethod(nameof(AbstractProviderHost.ProvideFromBase)),
+            };
+            ExpectThrows(
+                () => new DependencyGraph(new UnityRuntimeAdapter(), abstractProviderSource).Build(),
+                "抽象类无法实例化",
+                "抽象类 Provider 宿主",
+                errors);
+
+            // 8. [Inject] 构造函数声明在抽象类上：同样无法实例化
+            var abstractCtorSource = NewSource();
+            abstractCtorSource.InjectableConstructors = new[] { typeof(AbstractCtorHost).GetConstructor(Type.EmptyTypes) };
+            ExpectThrows(
+                () => new DependencyGraph(new UnityRuntimeAdapter(), abstractCtorSource).Build(),
+                "抽象类无法实例化",
+                "抽象类 [Inject] 构造函数",
+                errors);
+
+            // 9. 抽象基类上的 [Inject] 成员：合并到具体子类，抽象类本身不进依赖图
+            var baseField = typeof(AbstractConsumerBase).GetField(nameof(AbstractConsumerBase.dependency));
+            var inheritSource = NewSource();
+            inheritSource.InjectableFields = new[] { baseField };
+            inheritSource.InjectableConstructors = new[]
+            {
+                typeof(DerivedConsumer).GetConstructor(new[] { typeof(ServiceX) }),
+            };
+
+            var inheritGraph = new DependencyGraph(new UnityRuntimeAdapter(), inheritSource);
+            try
+            {
+                inheritGraph.Build();
+
+                if (!inheritGraph.InjectFields.TryGetValue(typeof(DerivedConsumer), out var inherited)
+                    || !inherited.Contains(baseField))
+                    errors.Add("抽象基类的 [Inject] 字段没有合并到具体子类");
+                if (inheritGraph.Nodes.Contains(typeof(AbstractConsumerBase)))
+                    errors.Add("抽象基类不应成为依赖图节点");
+            }
+            catch (Exception e)
+            {
+                errors.Add($"抽象基类成员合并：不应抛异常，实际抛出 {e.GetType().Name}：{e.Message}");
+            }
 
             if (errors.Count == 0)
                 Debug.Log("<color=green>PASS: 构建期校验分支正确</color>");
@@ -203,5 +250,29 @@ namespace DependencyInjection
     public class RootHost
     {
         public RootService ProvideRoot(SceneDependency scene) => new RootService(scene);
+    }
+
+    /// <summary>抽象基类承载注入点，具体子类应当继承它。</summary>
+    public abstract class AbstractConsumerBase
+    {
+        public ServiceX dependency;
+    }
+
+    /// <summary>具体子类：由 [Inject] 构造函数创建，用来验证基类成员被合并进来。</summary>
+    public class DerivedConsumer : AbstractConsumerBase
+    {
+        public DerivedConsumer(ServiceX dependency) { }
+    }
+
+    /// <summary>抽象 Provider 宿主，用于验证「[Provide] 不能写在抽象类上」。</summary>
+    public abstract class AbstractProviderHost
+    {
+        public ServiceX ProvideFromBase() => new ServiceX();
+    }
+
+    /// <summary>抽象类上的构造注入，用于验证构建期报错。</summary>
+    public abstract class AbstractCtorHost
+    {
+        public AbstractCtorHost() { }
     }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+### Added
+- 基类（含抽象基类）上的 `[Inject]` 字段 / 属性 / 方法支持继承注入，不再被静默跳过
+- `InjectExternal` 沿继承链注入，基类上的注入点对容器外创建的对象生效
+
+### Changed
+- `[Provide]` 与 `[Inject]` 构造函数声明在抽象类上改为构建期报错
+
 ## [0.1.0] - 2026-11-01
 ### Added
 - 特性驱动装配（`[Provide]` / `[Inject]` / `[ServiceScope]`）

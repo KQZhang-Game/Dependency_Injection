@@ -40,7 +40,7 @@ namespace DependencyInjection
         /// <summary>上一次扫描覆盖的程序集数量（已应用过滤器）。</summary>
         public int ScannedAssemblyCount { get; private set; }
 
-        /// <summary>上一次扫描得到的候选类型数量（已过滤掉非类和抽象类）。</summary>
+        /// <summary>上一次扫描得到的候选类型数量（已过滤掉非类）。</summary>
         public int ScannedTypeCount { get; private set; }
 
         /// <summary>上一次扫描（枚举程序集 + GetTypes + 类型过滤）的耗时，毫秒。</summary>
@@ -87,7 +87,9 @@ namespace DependencyInjection
                         return e.Types.Where(t => t != null);
                     }
                 })
-                .Where(type => type.IsClass && !type.IsAbstract)
+                // 抽象类也要保留：它不会成为节点，但基类上的 [Inject] 成员需要合并给具体子类。
+                // 在这里过滤掉会让基类注入静默失效。
+                .Where(type => type.IsClass)
                 .ToArray();
 
             ScannedTypeCount = types.Length;
