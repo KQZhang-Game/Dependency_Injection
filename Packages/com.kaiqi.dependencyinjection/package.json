@@ -1,6 +1,6 @@
 {
   "name": "com.kaiqi.dependencyinjection",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "Dependency Injection",
   "description": "轻量依赖注入容器：特性驱动装配、拓扑排序创建、场景对象注入、Scene/Root 双作用域。",
   "unity": "2022.3",

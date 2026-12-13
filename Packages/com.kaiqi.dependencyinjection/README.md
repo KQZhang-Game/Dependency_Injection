@@ -17,13 +17,13 @@
 
 **方式一：UPM Git URL（推荐）**
 
-前提：包已推送到公开的 Git 仓库并打了 tag。
+包已推送到 GitHub 并打了 tag，地址末尾的 `#v0.2.0` 就是版本锁。
 
 1. `Window → Package Manager → + → Add package from git URL...`
 2. 填写下面的地址（包位于仓库子目录，必须带 `?path=`）：
 
 ```text
-https://github.com/<USER>/<REPO>.git?path=/Packages/com.kaiqi.dependencyinjection#v0.1.0
+https://github.com/KQZhang-Game/Dependency_Injection.git?path=/Packages/com.kaiqi.dependencyinjection#v0.2.0
 ```
 
 也可以直接写进目标工程的 `Packages/manifest.json`：
@@ -31,7 +31,7 @@ https://github.com/<USER>/<REPO>.git?path=/Packages/com.kaiqi.dependencyinjectio
 ```json
 {
   "dependencies": {
-    "com.kaiqi.dependencyinjection": "https://github.com/<USER>/<REPO>.git?path=/Packages/com.kaiqi.dependencyinjection#v0.1.0"
+    "com.kaiqi.dependencyinjection": "https://github.com/KQZhang-Game/Dependency_Injection.git?path=/Packages/com.kaiqi.dependencyinjection#v0.2.0"
   }
 }
 ```
